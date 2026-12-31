@@ -26,6 +26,7 @@ Terminal:
 - [Claude Code](https://code.claude.com/docs), logged in with a Claude subscription.
   `claude` has to be in the `PATH` or installed with nvm.
 - For the panel: `xfce4-genmon-plugin`
+- For `--opencode`: [OpenCode](https://opencode.ai) and `jq`
 
 ## Install
 
@@ -39,7 +40,7 @@ ln -s "$PWD/claude-usage/claude_usage.sh" ~/bin/claude_usage.sh
 ## Usage
 
 ```
-claude_usage.sh [OPTION]
+claude_usage.sh [OPTION]...
 ```
 
 | Option | Output |
@@ -48,7 +49,24 @@ claude_usage.sh [OPTION]
 | `--plain` | plain text without colors |
 | `--xfce-panel` | markup for the Xfce generic monitor plugin |
 | `--refresh` | only fetch new numbers, print nothing |
+| `--redraw-panel ID` | with `--refresh`: then redraw the generic monitor with this ID (used by the click in the panel) |
 | `-h`, `--help` | show the help |
+
+### Several accounts
+
+By default the script shows the account that `claude` uses. To show others:
+
+| Option | Accounts |
+|---|---|
+| `--config-dir DIR` | the one signed in with `CLAUDE_CONFIG_DIR=DIR`, can be used several times |
+| `--opencode` | all accounts in the [OpenCode config](https://opencode.ai/docs/claude-agent) |
+
+```sh
+claude_usage.sh --config-dir ~/.claude --config-dir ~/.claude-2
+```
+
+Both can be combined with each other and with the output options. `--opencode`
+reads the global config and that of the current directory.
 
 ### Xfce panel
 
@@ -59,7 +77,7 @@ claude_usage.sh --xfce-panel
 ```
 
 Use the full path if the panel doesn't find the script. Hover to see the popup,
-click to open the usage page on claude.ai.
+click to fetch new numbers. That takes a few seconds.
 
 ## How it works
 
@@ -68,7 +86,7 @@ no tokens. The script therefore prints the last saved numbers immediately and
 refreshes them in the background if they are older than 5 minutes. On the very
 first run there is nothing to show yet, so run it again a few seconds later.
 
-The numbers are saved in `~/.cache/claude_usage`. The intervals and the
+The numbers are saved in `~/.cache/claude_usage`, separately for each account. The intervals and the
 percentages for the colors are set at the top of the script.
 
 It reads the text output of Claude Code, so it can break if that changes.

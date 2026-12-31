@@ -3,82 +3,208 @@
 # Display Claude session (5h) and weekly (7d) usage, in the terminal or in the
 # Xfce panel (generic monitor plugin, command: claude_usage.sh --xfce-panel)
 #
-# See --help for the output formats.
+# See --help for the output formats and how to show several accounts.
 #
 # Prints cached numbers immediately and refreshes them in the background,
 # because `claude -p "/usage"` takes a few seconds. It costs no tokens.
 
 refresh_every=300   # seconds between checks
+signed_out_every=30 # same, for accounts that are not signed in
 stale_after=1200    # grey out numbers older than this
 # Red: runs out before the reset at the average pace so far. Orange: above $warn.
 # Without a forecast (window just started, unknown reset): red above $crit.
 warn=90             # percent
 crit=95             # percent
-url='https://claude.ai/new#settings/usage'
 
-cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/claude_usage"
-cache="$cache_dir/usage"      # last good result: 4 lines
-attempt="$cache_dir/attempt"  # mtime: last check, successful or not
-mkdir -p "$cache_dir"
+cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/claude_usage"
+default_dir="$HOME/.claude"
 
 age() { # seconds since file was modified, huge if missing
 	echo $(( $(date +%s) - $(stat -c %Y "$1" 2>/dev/null || echo 0) ))
 }
 
-refresh() {
+# Absolute path of a Claude config folder. Expands ~, keeps symlinks.
+config_dir() {
+	local dir="$1"
+	case "$dir" in
+		'~') dir="$HOME" ;;
+		'~/'*) dir="$HOME/${dir#'~/'}" ;;
+	esac
+	realpath -ms -- "$dir"
+}
+
+short_dir() { # config folder with ~ for the home directory
+	case "$1" in
+		"$HOME"/*) echo "~${1#"$HOME"}" ;;
+		*) echo "$1" ;;
+	esac
+}
+
+# Select the account that the functions below work with. $1 config folder
+use_account() {
+	dir="$1"
+	cache_dir="$cache_root"
+	[ "$dir" != "$default_dir" ] \
+		&& cache_dir="$cache_root/accounts/$(sha256sum <<<"$dir" | cut -c 1-16)"
+	cache="$cache_dir/usage"      # last good result: 4 lines
+	attempt="$cache_dir/attempt"  # mtime: last check, successful or not
+	account="$cache_dir/account"  # "signed-out" or the plan, e.g. "pro"
+	mkdir -p "$cache_dir"
+}
+
+# claude and opencode may be installed via nvm, which is not in the panel's PATH
+add_nvm_path() { # command
+	local bin
+	bin="$(ls -v "$HOME"/.nvm/versions/node/*/bin/"$1" 2>/dev/null | tail -n 1)"
+	[ -n "$bin" ] && PATH="$(dirname "$bin"):$PATH"
+}
+
+# Runs in a subshell, so that lock, directory and environment stay separate
+refresh() (
+	[ -d "$dir" ] || exit
 	exec 9>"$cache_dir/lock"
-	flock -n 9 || return
+	if ! flock -n 9; then
+		# Another process is fetching already, its numbers are as good
+		flock -w 100 9
+		exit
+	fi
 	touch "$attempt"
 
-	# claude is installed via nvm, which is not in the panel's PATH
-	local bin out s w sr wr
-	bin="$(ls -v "$HOME"/.nvm/versions/node/*/bin/claude 2>/dev/null | tail -n 1)"
-	[ -n "$bin" ] && PATH="$(dirname "$bin"):$PATH"
+	add_nvm_path claude
+	# Claude Code looks for .claude.json in another place if the variable is
+	# set, even if it is set to the default folder
+	if [ "$dir" = "$default_dir" ]; then
+		unset CLAUDE_CONFIG_DIR
+	else
+		export CLAUDE_CONFIG_DIR="$dir"
+	fi
+	cd "$cache_dir" || exit
 
-	cd "$cache_dir" || return
-	out="$(timeout 60 claude -p "/usage" --no-session-persistence 9>&-)" || return
+	auth="$(timeout 30 claude auth status 9>&-)"
+	if grep -qP '"loggedIn":\s*false' <<<"$auth"; then
+		echo signed-out > "$account"
+		exit
+	fi
+	grep -m1 -oP '"subscriptionType":\s*"\K[^"]+' <<<"$auth" > "$account"
+
+	out="$(timeout 60 claude -p "/usage" --no-session-persistence 9>&-)" || exit
 
 	s="$(grep -m1 -oP '^Current session: \K[0-9]+(?=(\.[0-9]+)?% used)' <<<"$out")"
 	w="$(grep -m1 -oP '^Current week \(all models\): \K[0-9]+(?=(\.[0-9]+)?% used)' <<<"$out")"
 	sr="$(grep -m1 '^Current session:' <<<"$out" | grep -oP 'resets \K.*')"
 	wr="$(grep -m1 '^Current week (all models):' <<<"$out" | grep -oP 'resets \K.*')"
-	[ -n "$s" ] && [ -n "$w" ] || return
+	[ -n "$s" ] && [ -n "$w" ] || exit
 
 	printf '%s\n' "$s" "$w" "$sr" "$wr" > "$cache.tmp" && mv "$cache.tmp" "$cache"
+)
+
+# Config folders of the accounts that OpenCode uses, one per line.
+# Without a configDir, OpenCode uses the default account.
+opencode_dirs() {
+	local json
+	command -v jq >/dev/null || return
+	add_nvm_path opencode
+	json="$(timeout 10 opencode api get /api/config 2>/dev/null)" || return
+	jq -r --arg default "$main_dir" '
+		[.[] | .info.providers?["claude-agent"]? // empty] as $p
+		| ([$p[] | .settings?.configDir? // empty] | last // $default),
+		  ($p[] | .models? // {} | .[] | .settings?.configDir? // empty)
+		| if type == "array" then .[] else . end
+		| strings
+	' <<<"$json" 2>/dev/null
 }
 
 usage() {
 	cat <<EOF
-Usage: $(basename "$0") [OPTION]
+Usage: $(basename "$0") [OPTION]...
 
 Show Claude session (5h) and weekly (7d) usage.
 
-  --color        colorful terminal output (default; plain if the output is
-                 not a terminal or NO_COLOR is set)
-  --plain        plain text without colors
-  --xfce-panel   markup for the Xfce generic monitor plugin
-  --refresh      only fetch new numbers, print nothing
-  -h, --help     show this help
+Output:
+  --color            colorful terminal output (default; plain if the output is
+                     not a terminal or NO_COLOR is set)
+  --plain            plain text without colors
+  --xfce-panel       markup for the Xfce generic monitor plugin
+  --refresh          only fetch new numbers, print nothing
+  --redraw-panel ID  with --refresh: then redraw the generic monitor with this
+                     ID. A click on the panel text uses this.
+  -h, --help         show this help
+
+Accounts (default: the one that claude uses):
+  --config-dir DIR   account signed in with CLAUDE_CONFIG_DIR=DIR, can be
+                     used several times
+  --opencode         all accounts in the OpenCode config (needs opencode, jq)
 EOF
 }
 
-if [ "$#" -gt 1 ]; then
-	usage >&2
-	exit 2
-fi
-case "$1" in
-	'')
-		format=color
-		{ [ ! -t 1 ] || [ -n "$NO_COLOR" ]; } && format=plain
-		;;
-	--color|--plain|--xfce-panel) format="${1#--}" ;;
-	--refresh) refresh; exit ;;
-	-h|--help) usage; exit ;;
-	*) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
-esac
+main_dir="$(config_dir "${CLAUDE_CONFIG_DIR:-$default_dir}")"
+format=color
+{ [ ! -t 1 ] || [ -n "$NO_COLOR" ]; } && format=plain
+dirs=()
+opencode=0
+only_refresh=0
+redraw=
+note=
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--color|--plain|--xfce-panel) format="${1#--}" ;;
+		--refresh) only_refresh=1 ;;
+		--redraw-panel)
+			shift
+			redraw="$1"
+			[[ "$redraw" =~ ^[0-9]+$ ]] || { echo "--redraw-panel needs a plugin ID" >&2; exit 2; }
+			;;
+		--opencode) opencode=1 ;;
+		--config-dir|--config-dir=*)
+			if [ "$1" = --config-dir ]; then
+				shift
+				value="$1"
+			else
+				value="${1#*=}"
+			fi
+			[ -n "$value" ] || { echo "--config-dir needs a folder" >&2; exit 2; }
+			dirs+=("$(config_dir "$value")")
+			;;
+		-h|--help) usage; exit ;;
+		*) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+	esac
+	shift
+done
 
-if [ "$(age "$attempt")" -ge "$refresh_every" ]; then
-	setsid "$0" --refresh </dev/null >/dev/null 2>&1 &
+# Name the accounts only if they were asked for
+named=0
+{ [ "${#dirs[@]}" -gt 0 ] || [ "$opencode" = 1 ]; } && named=1
+
+if [ "$opencode" = 1 ]; then
+	found="$(opencode_dirs)"
+	if [ -n "$found" ]; then
+		while IFS= read -r value; do
+			dirs+=("$(config_dir "$value")")
+		done <<<"$found"
+	else
+		note="Could not read the accounts from OpenCode"
+	fi
+fi
+[ "${#dirs[@]}" -eq 0 ] && dirs=("$main_dir")
+
+# Every account only once, in the given order
+declare -A seen
+unique=()
+for value in "${dirs[@]}"; do
+	[ -n "${seen[$value]}" ] && continue
+	seen[$value]=1
+	unique+=("$value")
+done
+dirs=("${unique[@]}")
+
+if [ "$only_refresh" = 1 ]; then
+	for value in "${dirs[@]}"; do
+		use_account "$value"
+		refresh &
+	done
+	wait
+	[ -n "$redraw" ] && xfce4-panel --plugin-event="genmon-$redraw:refresh:bool:true"
+	exit
 fi
 
 # Escape text for the panel markup
@@ -254,37 +380,95 @@ details() {
 	fi
 }
 
-if [ -s "$cache" ]; then
-	{ read -r s; read -r w; read -r sr; read -r wr; } < "$cache"
-	at="$(stat -c %Y "$cache")"
-	s_reset="$(reset_epoch "$sr")"
-	w_reset="$(reset_epoch "$wr")"
-	s_empty="$(empty_epoch "$s" 18000 "$s_reset" "$at")"
-	w_empty="$(empty_epoch "$w" 604800 "$w_reset" "$at")"
-	updated="Updated: $(date -r "$cache" '+%a %H:%M %Z')"
-	stale=0
-	if [ "$(age "$cache")" -ge "$stale_after" ]; then
-		stale=1
-		txt="<span foreground='#888888'>5h $s% · 7d $w%</span>"
-		updated="$updated (outdated)"
-	else
-		txt="5h $(colored "$s" "$s_empty" "$s_reset") · 7d $(colored "$w" "$w_empty" "$w_reset")"
+# Sets txt (panel text) and tool (details) for the selected account
+show_account() {
+	local state every s w sr wr at s_reset w_reset s_empty w_empty updated stale name login
+	state="$(cat "$account" 2>/dev/null)"
+	every="$refresh_every"
+	[ "$state" = signed-out ] && every="$signed_out_every"
+	if [ -d "$dir" ] && [ "$(age "$attempt")" -ge "$every" ]; then
+		setsid "$0" --refresh --config-dir "$dir" </dev/null >/dev/null 2>&1 &
 	fi
-	tool="$(details Session "$s" 18000 "$sr" "$s_reset" "$s_empty")
+
+	if [ ! -d "$dir" ] || [ "$state" = signed-out ]; then
+		login='claude auth login'
+		[ "$dir" != "$default_dir" ] && login="CLAUDE_CONFIG_DIR=$(printf %q "$dir") $login"
+		txt="<span foreground='#888888'>signed out</span>"
+		tool="Not signed in. To sign in, run:
+$(escape "$login")"
+		state=
+	elif [ -s "$cache" ]; then
+		{ read -r s; read -r w; read -r sr; read -r wr; } < "$cache"
+		at="$(stat -c %Y "$cache")"
+		s_reset="$(reset_epoch "$sr")"
+		w_reset="$(reset_epoch "$wr")"
+		s_empty="$(empty_epoch "$s" 18000 "$s_reset" "$at")"
+		w_empty="$(empty_epoch "$w" 604800 "$w_reset" "$at")"
+		updated="Updated: $(date -r "$cache" '+%a %H:%M %Z')"
+		stale=0
+		if [ "$(age "$cache")" -ge "$stale_after" ]; then
+			stale=1
+			txt="<span foreground='#888888'>5h $s% · 7d $w%</span>"
+			updated="$updated (outdated)"
+		else
+			txt="5h $(colored "$s" "$s_empty" "$s_reset") · 7d $(colored "$w" "$w_empty" "$w_reset")"
+		fi
+		tool="$(details Session "$s" 18000 "$sr" "$s_reset" "$s_empty")
 
 $(details Week "$w" 604800 "$wr" "$w_reset" "$w_empty")
 
 $updated"
-else
-	txt="<span foreground='#888888'>5h ? · 7d ?</span>"
-	tool="No Claude usage data yet"
-fi
+	else
+		txt="<span foreground='#888888'>5h ? · 7d ?</span>"
+		tool="No Claude usage data yet"
+	fi
+
+	if [ "$named" = 1 ]; then
+		name="$(short_dir "$dir")${state:+ ($state)}"
+		tool="$(bold "$(escape "$name")")
+$tool"
+	fi
+}
+
+# ID of the generic monitor that runs this script, empty if it can't be found.
+# Its process is: wrapper-2.0 .../libgenmon.so ID ...
+panel_id() {
+	local args
+	mapfile -d '' -t args 2>/dev/null < "/proc/$PPID/cmdline"
+	[[ "${args[1]}" == */libgenmon.so && "${args[2]}" =~ ^[0-9]+$ ]] && echo "${args[2]}"
+}
+
+# Command for a click on the panel text: refresh the shown accounts
+click_command() {
+	local id arg line=
+	local -a cmd=("$(realpath -s -- "$0")" --refresh)
+	for arg in "${dirs[@]}"; do
+		cmd+=(--config-dir "$arg")
+	done
+	id="$(panel_id)"
+	[ -n "$id" ] && cmd+=(--redraw-panel "$id")
+	# The panel splits the command like a shell, but knows only simple quotes
+	for arg in "${cmd[@]}"; do
+		line+="${line:+ }'${arg//\'/\'\\\'\'}'"
+	done
+	echo "$line"
+}
+
+all_txt=
+all_tool=
+for value in "${dirs[@]}"; do
+	use_account "$value"
+	show_account
+	all_txt+="${all_txt:+ | }$txt"
+	all_tool+="${all_tool:+$'\n\n\n'}$tool"
+done
+[ -n "$note" ] && all_tool+=$'\n\n'"$note"
 
 if [ "$format" != xfce-panel ]; then
-	echo "$tool"
+	echo "$all_tool"
 	exit
 fi
 
-echo "<txt>$txt</txt>"
-echo "<txtclick>xdg-open $url</txtclick>"
-echo "<tool>$tool</tool>"
+echo "<txt>$all_txt</txt>"
+echo "<txtclick>$(click_command)</txtclick>"
+echo "<tool>$all_tool</tool>"
