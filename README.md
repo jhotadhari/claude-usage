@@ -16,8 +16,10 @@ Terminal:
 - The bar shows the used percentage, the white marker how much of the time
   window has passed. If the bar is past the marker, you are using the limit
   faster than time passes.
-- Red: at the average pace so far, the limit runs out before the reset.
-  Orange: 90% or more used. Blue: all fine. Grey: outdated numbers.
+- Green: below 50% used, and at the average pace so far the limit lasts until
+  the reset. Yellow: 50% or more, or the limit runs out before the reset at
+  that pace. Red: 85% or more, or it runs out before the reset with 80% or
+  more used. Grey: outdated numbers.
 
 ## Requirements
 
@@ -87,7 +89,8 @@ refreshes them in the background if they are older than 5 minutes. On the very
 first run there is nothing to show yet, so run it again a few seconds later.
 
 The numbers are saved in `~/.cache/claude_usage`, separately for each account. The intervals and the
-percentages for the colors are set at the top of the script.
+percentages for the colors are set at the top of the script (`green`, `warn`,
+`fast`).
 
 It reads the text output of Claude Code, so it can break if that changes.
 

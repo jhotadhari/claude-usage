@@ -11,10 +11,14 @@
 refresh_every=300   # seconds between checks
 signed_out_every=30 # same, for accounts that are not signed in
 stale_after=1200    # grey out numbers older than this
-# Red: runs out before the reset at the average pace so far. Orange: above $warn.
-# Without a forecast (window just started, unknown reset): red above $crit.
-warn=90             # percent
-crit=95             # percent
+# At the average pace so far, the limit runs out before the reset or not.
+# Green: below $green, and it lasts until the reset.
+# Yellow: above $green, or it runs out before the reset.
+# Red: above $warn, or it runs out before the reset and above $fast. At 100% always.
+# Early in a window there is no forecast yet (window just started, unknown reset).
+green=50            # percent
+warn=85             # percent
+fast=80             # percent, with a forecast that runs out before the reset
 
 cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/claude_usage"
 default_dir="$HOME/.claude"
@@ -221,23 +225,21 @@ bold() {
 	esac
 }
 
-color_for() { # percent, time it runs out (empty if no forecast), reset time
-	if [ "$1" -ge 100 ] || { [ -n "$2" ] && [ "$2" -lt "$3" ]; } \
-		|| { [ -z "$2" ] && [ "$1" -ge "$crit" ]; }; then
+# $1 percent, $2 time it runs out (empty if no forecast), $3 reset time
+color_for() {
+	local runs_out=0
+	[ -n "$2" ] && [ "$2" -lt "$3" ] && runs_out=1
+	if [ "$1" -ge 100 ] || [ "$1" -ge "$warn" ] || { [ $runs_out = 1 ] && [ "$1" -ge "$fast" ]; }; then
 		echo '#e53935'
-	elif [ "$1" -ge "$warn" ]; then
-		echo '#fb8c00'
+	elif [ "$1" -ge "$green" ] || [ $runs_out = 1 ]; then
+		echo '#fdd835'
+	else
+		echo '#43a047'
 	fi
 }
 
 colored() { # same arguments as color_for
-	local color
-	color="$(color_for "$@")"
-	if [ -n "$color" ]; then
-		echo "<span foreground='$color'>$1%</span>"
-	else
-		echo "$1%"
-	fi
+	echo "<span foreground='$(color_for "$@")'>$1%</span>"
 }
 
 # Progress bar, see panel_bar for the arguments
@@ -255,9 +257,9 @@ terminal_bar() {
 	if [ "$format" = color ]; then
 		case "$2" in
 			'#e53935') ansi=31 ;;
-			'#fb8c00') ansi=33 ;;
+			'#fdd835') ansi=33 ;;
+			'#43a047') ansi=32 ;;
 			'#888888') ansi=37 ;;
-			*) ansi=34 ;;
 		esac
 		fill=$'\e['"${ansi}m█"
 		track=$'\e[90m░'
@@ -360,7 +362,7 @@ details() {
 	[ "$stale" = 1 ] && color='#888888'
 
 	bold "$1: $2% used"
-	bar "$2" "${color:-#4a90e2}" "$pos"
+	bar "$2" "${color:-#888888}" "$pos"
 	if [ -z "$5" ]; then
 		echo "Resets: $(escape "${4:-unknown}")"
 		return
